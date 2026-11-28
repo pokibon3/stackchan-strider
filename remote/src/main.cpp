@@ -5,6 +5,7 @@
 //    最後に見つけたチャンネルは覚えておき、次はそこから探す
 //  - 本体を見つけたら、その本体だけに送る(近くの別の本体は動かさない)
 //  - 正面のボタン(A)で顔を上へ、側面のボタン(B)で下へ、10° ずつ
+//  - A を長押しすると設定モード。A / B で歩く速さの上限を 10% ずつ変える(本体に保存される)。もう一度長押しで戻る
 //  - 起動した直後のスティックの位置を中心にする(起動するときはスティックに触れない)
 //  - 歩くか旋回するかは倒れの大きいほうの軸で決め、もう一方は 0 にして送る(斜めに倒しても行き来しない)
 //
@@ -45,6 +46,7 @@ constexpr uint32_t LINK_LOST_MS = 3000;  // 本体の返事がこの時間来な
 constexpr uint32_t HOP_MS = 300;  // 探している間、1 つのチャンネルにとどまる時間
 constexpr int CHANNEL_MIN = 1, CHANNEL_MAX = 13;
 constexpr int LOOK_STEP = 10, LOOK_MAX = 60;  // 顔の上下 [°]
+constexpr uint32_t HOLD_MS = 800;  // A をこの時間押し続けると、設定モードに入る / 戻る
 
 const uint8_t BROADCAST[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 
@@ -58,6 +60,8 @@ int look = 0;  // 顔の上下 [°]
 bool lookTouched = false;  // ボタンで顔の上下を変えたか(変えるまでは本体の顔を動かさない)
 int channel = CHANNEL_MIN;
 uint8_t seq = 0;
+bool setupMode = false;  // 設定モード(歩く速さの上限を変える)。この間は本体を動かさない
+int pendingLimit = -1;  // 本体へ送っている途中の上限 [%](-1 = なし)。本体の返事がこの値になったら -1 に戻す
 
 // 本体からの返事。受け取りは Wi-Fi のタスクで起きる
 portMUX_TYPE statusMux = portMUX_INITIALIZER_UNLOCKED;
@@ -192,9 +196,10 @@ void sendCommand(bool toRobot) {
     RemoteCommand command = {};
     memcpy(command.magic, "STRC", 4);
     command.version = strider_remote::VERSION;
-    command.x = static_cast<int8_t>(stickX);
-    command.y = static_cast<int8_t>(stickY);
+    command.x = static_cast<int8_t>(setupMode ? 0 : stickX);  // 設定モードの間は止めておく
+    command.y = static_cast<int8_t>(setupMode ? 0 : stickY);
     command.look = lookTouched ? static_cast<uint8_t>(look) : strider_remote::LOOK_KEEP;
+    command.limit = pendingLimit > 0 ? static_cast<uint8_t>(pendingLimit) : strider_remote::LIMIT_KEEP;
     command.seq = seq++;
     uint8_t mac[6];
     if (toRobot) {
@@ -209,6 +214,102 @@ void sendCommand(bool toRobot) {
 }
 
 // ---------------------------------------------------------------- 画面(縦 240 × 横 135)
+// 色(RGB565)
+constexpr uint16_t C_BG = 0x0861;  // 背景(濃い紺)
+constexpr uint16_t C_CARD = 0x18C3;  // カード
+constexpr uint16_t C_LINE = 0x39E7;  // 枠・目盛り
+constexpr uint16_t C_DIM = 0x7BEF;  // 補足の文字
+constexpr uint16_t C_TEXT = 0xFFFF;
+constexpr uint16_t C_ACCENT = 0x2D7F;  // 水色
+constexpr uint16_t C_GO = 0x2E8B;  // 緑(つながっている、前進)
+constexpr uint16_t C_BACK = 0xFD20;  // 橙(後退)
+constexpr uint16_t C_TURN = 0xB2BF;  // 紫(旋回)
+constexpr uint16_t C_WARN = 0xFE60;  // 黄
+constexpr uint16_t C_BAD = 0xF8A6;  // 赤
+constexpr int W = 135;
+
+struct Snapshot {
+    RemoteStatus status;
+    uint32_t replyMs;
+};
+
+Snapshot snapshot() {
+    Snapshot snap;
+    portENTER_CRITICAL(&statusMux);
+    snap.status = lastStatus;
+    snap.replyMs = lastReplyMs;
+    portEXIT_CRITICAL(&statusMux);
+    return snap;
+}
+
+// 電池マーク(枠と、残りに応じた中身)と %。right は右端の x
+void drawBattery(int right, int y, int level) {
+    level = constrain(level, 0, 100);
+    const uint16_t color = level <= 15 ? C_BAD : level <= 35 ? C_WARN : C_GO;
+    char text[8];
+    snprintf(text, sizeof(text), "%d%%", level);
+    canvas.setFont(&fonts::lgfxJapanGothic_12);
+    canvas.setTextDatum(textdatum_t::middle_right);
+    canvas.setTextColor(C_TEXT);
+    canvas.drawString(text, right, y);
+    const int bw = 20, bh = 10;
+    const int bx = right - canvas.textWidth(text) - 4 - bw - 2;
+    const int by = y - bh / 2;
+    canvas.drawRoundRect(bx, by, bw, bh, 2, C_TEXT);
+    canvas.fillRect(bx + bw, by + 3, 2, bh - 6, C_TEXT);  // 端子
+    const int fill = (bw - 4) * level / 100;
+    if (fill > 0) {
+        canvas.fillRect(bx + 2, by + 2, fill, bh - 4, color);
+    }
+}
+
+// 上の帯: つながり(左)と、リモコンの電池(右)
+void drawHeader(uint32_t now, bool isLinked, const char* title) {
+    canvas.fillRect(0, 0, W, 20, C_CARD);
+    canvas.setFont(&fonts::lgfxJapanGothic_12);
+    canvas.setTextDatum(textdatum_t::middle_left);
+    char text[24];
+    if (title) {
+        canvas.setTextColor(C_ACCENT);
+        canvas.drawString(title, 6, 10);
+    } else {
+        const bool blink = (now / 400) % 2 == 0;
+        canvas.fillCircle(9, 10, 4, isLinked ? C_GO : (blink ? C_WARN : C_LINE));
+        snprintf(text, sizeof(text), isLinked ? "ch%d" : "探索 ch%d", channel);
+        canvas.setTextColor(isLinked ? C_TEXT : C_WARN);
+        canvas.drawString(text, 17, 10);
+    }
+    drawBattery(W - 4, 10, M5.Power.getBatteryLevel());
+}
+
+// 動きのアイコン(三角や矢印)。cx, cy は中心
+void drawDriveIcon(int drive, int cx, int cy, uint16_t color) {
+    switch (drive) {
+        case 1:
+            canvas.fillTriangle(cx, cy - 9, cx - 9, cy + 7, cx + 9, cy + 7, color);
+            break;
+        case -1:
+            canvas.fillTriangle(cx, cy + 9, cx - 9, cy - 7, cx + 9, cy - 7, color);
+            break;
+        case 2:
+        case -2: {
+            // 上半分の円弧と、端の下向きの矢じり(2 = 時計回りなので右端、-2 は左端)。角度は 3 時が 0 で時計回り
+            canvas.fillArc(cx, cy + 3, 9, 6, 180, 360, color);
+            const int tx = drive == 2 ? cx + 7 : cx - 7;
+            canvas.fillTriangle(tx - 5, cy + 2, tx + 5, cy + 2, tx, cy + 9, color);
+            break;
+        }
+        case 3:
+            canvas.drawCircle(cx, cy, 8, color);
+            canvas.drawLine(cx, cy, cx, cy - 6, color);
+            canvas.drawLine(cx, cy, cx + 4, cy + 3, color);
+            break;
+        default:
+            canvas.fillRoundRect(cx - 7, cy - 7, 14, 14, 2, color);
+            break;
+    }
+}
+
 const char* driveName(int drive) {
     switch (drive) {
         case 1: return "前進";
@@ -216,75 +317,189 @@ const char* driveName(int drive) {
         case 2: return "右に回る";
         case -2: return "左に回る";
         case 3: return "旋回の調整中";
-        default: return "止まっている";
+        default: return "停止";
     }
 }
 
-void drawScreen(uint32_t now, bool isLinked) {
-    RemoteStatus status;
-    uint32_t replyMs;
-    portENTER_CRITICAL(&statusMux);
-    status = lastStatus;
-    replyMs = lastReplyMs;
-    portEXIT_CRITICAL(&statusMux);
+uint16_t driveColor(int drive) {
+    switch (drive) {
+        case 1: return C_GO;
+        case -1: return C_BACK;
+        case 2:
+        case -2: return C_TURN;
+        case 3: return C_WARN;
+        default: return C_DIM;
+    }
+}
 
-    canvas.fillSprite(TFT_BLACK);
+// 下の段の小さなカード(見出しと値)
+void drawTile(int x, int y, int w, const char* label, const char* value, uint16_t valueColor) {
+    canvas.fillRoundRect(x, y, w, 34, 5, C_CARD);
+    canvas.setTextDatum(textdatum_t::top_center);
+    canvas.setFont(&fonts::lgfxJapanGothic_12);
+    canvas.setTextColor(C_DIM);
+    canvas.drawString(label, x + w / 2, y + 3);
     canvas.setFont(&fonts::lgfxJapanGothic_16);
-    canvas.setTextDatum(textdatum_t::top_left);
+    canvas.setTextColor(valueColor);
+    canvas.drawString(value, x + w / 2, y + 16);
+}
 
-    // 1 行目: つながり
-    canvas.fillRect(0, 0, 135, 22, isLinked ? TFT_DARKGREEN : TFT_MAROON);
-    canvas.setTextColor(TFT_WHITE);
-    char line[40];
-    snprintf(line, sizeof(line), isLinked ? "接続 ch%d" : "探す ch%d", channel);
-    canvas.drawString(line, 4, 3);
-
-    int y = 28;
-    if (isLinked) {
-        canvas.setTextColor(TFT_WHITE);
-        canvas.drawString(driveName(status.drive), 4, y);
-        y += 20;
-        snprintf(line, sizeof(line), "本体 %.2fV", status.millivolt / 1000.0f);
-        canvas.drawString(line, 4, y);
-        y += 20;
-        // 左右に倒しているのに旋回の調整がまだなら、そう出す(本体は止まったまま)
-        if (status.calib == 0 || status.calib == 3) {
-            canvas.setTextColor(abs(stickX) >= 40 ? TFT_YELLOW : TFT_DARKGREY);
-            canvas.drawString("旋回は未調整", 4, y);
-        }
-    } else {
-        canvas.setTextColor(TFT_LIGHTGREY);
-        canvas.drawString(replyMs ? "本体を見失った" : "本体を探して", 4, y);
-        canvas.drawString(replyMs ? "探しています" : "います", 4, y + 20);
-    }
-
-    // スティック
-    const int cx = 67, cy = 140, r = 38;
-    canvas.drawCircle(cx, cy, r, TFT_DARKGREY);
-    canvas.drawCircle(cx, cy, r * 15 / 100, TFT_DARKGREY);  // これより内側は歩かない
-    canvas.drawFastVLine(cx, cy - r, r * 2, TFT_DARKGREY);
-    canvas.drawFastHLine(cx - r, cy, r * 2, TFT_DARKGREY);
+// スティックのパッド。歩かない範囲(中心の丸)と、旋回になる帯(左右)を色分けする
+void drawPad(int cx, int cy, int r, bool isLinked) {
+    canvas.fillCircle(cx, cy, r, C_CARD);
+    const int band = r * 40 / 100;  // 左右の倒れ 40 から旋回
+    canvas.fillArc(cx, cy, r, r - 6, 135, 225, 0x3015);  // 左の帯(薄い紫)
+    canvas.fillArc(cx, cy, r, r - 6, 315, 360, 0x3015);  // 右の帯(0° をまたがないよう 2 つに分ける)
+    canvas.fillArc(cx, cy, r, r - 6, 0, 45, 0x3015);
+    canvas.drawCircle(cx, cy, r, C_LINE);
+    canvas.drawFastVLine(cx, cy - r + 4, (r - 4) * 2, C_LINE);
+    canvas.drawFastHLine(cx - r + 4, cy, (r - 4) * 2, C_LINE);
+    canvas.drawFastVLine(cx - band, cy - 4, 9, C_LINE);
+    canvas.drawFastVLine(cx + band, cy - 4, 9, C_LINE);
+    canvas.drawCircle(cx, cy, r * 15 / 100, C_LINE);  // これより内側は歩かない
     if (!joystickFound) {
-        canvas.setTextColor(TFT_RED);
+        canvas.setFont(&fonts::lgfxJapanGothic_12);
         canvas.setTextDatum(textdatum_t::middle_center);
-        canvas.drawString("スティック", cx, cy - 10);
-        canvas.drawString("が無い", cx, cy + 10);
-        canvas.setTextDatum(textdatum_t::top_left);
-    } else {
-        canvas.fillCircle(cx + stickX * r / 100, cy - stickY * r / 100, 7, isLinked ? TFT_CYAN : TFT_DARKGREY);
+        canvas.setTextColor(C_BAD);
+        canvas.drawString("スティックが", cx, cy - 8);
+        canvas.drawString("見つからない", cx, cy + 8);
+        return;
+    }
+    const int dx = cx + stickX * (r - 7) / 100, dy = cy - stickY * (r - 7) / 100;
+    const uint16_t dot = isLinked ? C_ACCENT : C_DIM;
+    if (stickX || stickY) {
+        canvas.drawLine(cx, cy, dx, dy, dot);
+    }
+    canvas.fillCircle(dx, dy, 7, dot);
+    canvas.drawCircle(dx, dy, 7, C_TEXT);
+}
+
+void drawMainScreen(uint32_t now, bool isLinked) {
+    const Snapshot snap = snapshot();
+    const RemoteStatus& st = snap.status;
+    canvas.fillSprite(C_BG);
+    drawHeader(now, isLinked, nullptr);
+    char text[32];
+
+    // 動き(大きく)
+    const int drive = isLinked ? st.drive : 0;
+    const uint16_t color = isLinked ? driveColor(drive) : C_DIM;
+    drawDriveIcon(drive, 18, 42, color);
+    canvas.setFont(&fonts::lgfxJapanGothic_20);
+    canvas.setTextDatum(textdatum_t::middle_left);
+    canvas.setTextColor(isLinked ? C_TEXT : C_DIM);
+    canvas.drawString(isLinked ? driveName(drive) : (snap.replyMs ? "見失いました" : "本体を探しています"), 34, 42);
+    // 注意の行
+    canvas.setFont(&fonts::lgfxJapanGothic_12);
+    canvas.setTextDatum(textdatum_t::middle_center);
+    if (!isLinked) {
+        canvas.setTextColor(C_DIM);
+        canvas.drawString("本体の電源と選択を確認", W / 2, 64);
+    } else if (st.calib == 0 || st.calib == 3) {
+        canvas.setTextColor(abs(stickX) >= 40 ? C_WARN : C_DIM);
+        canvas.drawString("旋回は未調整(スマホで調整)", W / 2, 64);
     }
 
-    // 顔の上下と、リモコンの電池
-    canvas.setTextColor(TFT_WHITE);
-    snprintf(line, sizeof(line), "顔 %d°", look);
-    canvas.drawString(line, 4, 188);
-    canvas.setTextColor(TFT_DARKGREY);
-    canvas.drawString("A:上 B:下", 70, 188);
-    const int battery = M5.Power.getBatteryLevel();
-    snprintf(line, sizeof(line), "電池 %d%%", constrain(battery, 0, 100));
-    canvas.setTextColor(battery >= 0 && battery < 20 ? TFT_RED : TFT_LIGHTGREY);
-    canvas.drawString(line, 4, 214);
+    drawPad(W / 2, 124, 48, isLinked);
+
+    // 下の段: 本体の電池・顔・上限
+    const int tw = 41, gap = 3, tx = (W - tw * 3 - gap * 2) / 2, ty = 182;
+    if (isLinked) {
+        snprintf(text, sizeof(text), "%.1fV", st.millivolt / 1000.0f);
+        drawTile(tx, ty, tw, "本体", text, C_TEXT);
+    } else {
+        drawTile(tx, ty, tw, "本体", "--", C_DIM);
+    }
+    snprintf(text, sizeof(text), "%d°", look);
+    drawTile(tx + tw + gap, ty, tw, "顔", text, C_TEXT);
+    if (isLinked) {
+        snprintf(text, sizeof(text), "%d%%", st.limit);
+        drawTile(tx + (tw + gap) * 2, ty, tw, "上限", text, st.limit >= 100 ? C_WARN : C_TEXT);
+    } else {
+        drawTile(tx + (tw + gap) * 2, ty, tw, "上限", "--", C_DIM);
+    }
+
+    // 操作の案内
+    canvas.setFont(&fonts::lgfxJapanGothic_12);
+    canvas.setTextDatum(textdatum_t::bottom_center);
+    canvas.setTextColor(C_DIM);
+    canvas.drawString("A/B 顔の上下  A長押し 設定", W / 2, 239);
     canvas.pushSprite(0, 0);
+}
+
+void drawSetupScreen(uint32_t now, bool isLinked) {
+    const Snapshot snap = snapshot();
+    canvas.fillSprite(C_BG);
+    drawHeader(now, isLinked, "設定");
+    canvas.setTextDatum(textdatum_t::top_center);
+    canvas.setFont(&fonts::lgfxJapanGothic_16);
+    canvas.setTextColor(C_TEXT);
+    canvas.drawString("歩く速さの上限", W / 2, 32);
+
+    if (!isLinked) {
+        canvas.setFont(&fonts::lgfxJapanGothic_12);
+        canvas.setTextColor(C_WARN);
+        canvas.drawString("本体とつながって", W / 2, 96);
+        canvas.drawString("いません", W / 2, 112);
+    } else {
+        const int value = pendingLimit > 0 ? pendingLimit : snap.status.limit;
+        char text[8];
+        snprintf(text, sizeof(text), "%d", value);
+        canvas.setFont(&fonts::FreeSansBold24pt7b);
+        canvas.setTextDatum(textdatum_t::middle_right);
+        canvas.setTextColor(value >= 100 ? C_WARN : C_ACCENT);
+        canvas.drawString(text, W / 2 + 22, 86);
+        canvas.setFont(&fonts::lgfxJapanGothic_20);
+        canvas.setTextDatum(textdatum_t::middle_left);
+        canvas.drawString("%", W / 2 + 26, 92);
+
+        // 20〜100 のバー(10 ごとの目盛り)
+        const int bx = 12, bw = W - 24, by = 122, bh = 10;
+        canvas.fillRoundRect(bx, by, bw, bh, 5, C_CARD);
+        const int fill = bw * (value - strider_remote::LIMIT_MIN) / (strider_remote::LIMIT_MAX - strider_remote::LIMIT_MIN);
+        canvas.fillRoundRect(bx, by, max(fill, bh), bh, 5, value >= 100 ? C_WARN : C_ACCENT);
+        for (int v = strider_remote::LIMIT_MIN; v <= strider_remote::LIMIT_MAX; v += strider_remote::LIMIT_STEP) {
+            const int x = bx + bw * (v - strider_remote::LIMIT_MIN) / (strider_remote::LIMIT_MAX - strider_remote::LIMIT_MIN);
+            canvas.drawFastVLine(x, by + bh + 2, 4, C_LINE);
+        }
+        canvas.setFont(&fonts::lgfxJapanGothic_12);
+        canvas.setTextColor(C_DIM);
+        canvas.setTextDatum(textdatum_t::top_left);
+        canvas.drawString("20", bx - 4, by + 18);
+        canvas.setTextDatum(textdatum_t::top_right);
+        canvas.drawString("100", bx + bw + 6, by + 18);
+        canvas.setTextDatum(textdatum_t::top_center);
+        if (pendingLimit > 0) {
+            canvas.setTextColor(C_WARN);
+            canvas.drawString("本体に送っています", W / 2, 152);
+        } else {
+            canvas.setTextColor(C_GO);
+            canvas.drawString("本体に保存済み", W / 2, 152);
+        }
+    }
+
+    // ボタンの案内
+    const int y = 180;
+    canvas.fillRoundRect(8, y, W - 16, 44, 6, C_CARD);
+    canvas.setFont(&fonts::lgfxJapanGothic_12);
+    canvas.setTextDatum(textdatum_t::middle_left);
+    canvas.setTextColor(C_TEXT);
+    canvas.drawString("A  +10%", 16, y + 12);
+    canvas.drawString("B  -10%", 74, y + 12);
+    canvas.setTextColor(C_DIM);
+    canvas.drawString("A長押しで戻る", 16, y + 31);
+    canvas.setTextDatum(textdatum_t::bottom_center);
+    canvas.drawString("設定中は本体を止めています", W / 2, 239);
+    canvas.pushSprite(0, 0);
+}
+
+// 上限を 1 段変える。送っている途中なら、その値から変える
+void stepLimit(int delta, bool isLinked) {
+    if (!isLinked) {
+        return;
+    }
+    const int base = pendingLimit > 0 ? pendingLimit : snapshot().status.limit;
+    pendingLimit = constrain(base + delta, static_cast<int>(strider_remote::LIMIT_MIN), static_cast<int>(strider_remote::LIMIT_MAX));
 }
 
 }  // namespace
@@ -294,6 +509,7 @@ void setup() {
     M5.begin(cfg);
     M5.Display.setRotation(0);
     M5.Display.setBrightness(80);
+    M5.BtnA.setHoldThresh(HOLD_MS);
     canvas.setColorDepth(16);
     canvas.createSprite(M5.Display.width(), M5.Display.height());
     Serial.begin(115200);
@@ -321,18 +537,37 @@ void loop() {
     M5.update();
     const uint32_t now = millis();
 
-    if (M5.BtnA.wasPressed()) {
-        look = min(look + LOOK_STEP, LOOK_MAX);
-        lookTouched = true;
-    }
-    if (M5.BtnB.wasPressed()) {
-        look = max(look - LOOK_STEP, 0);
-        lookTouched = true;
-    }
-
     static uint32_t sendAtMs = 0;
     static bool wasLinked = false;
     const bool isLinked = linked(now);
+
+    // A の長押しで設定モードに入る / 戻る。短く押したときは、通常は顔の上下、設定モードでは上限を変える
+    if (M5.BtnA.wasHold()) {
+        setupMode = !setupMode;
+        sendAtMs = now;  // すぐ描き直す
+    } else if (M5.BtnA.wasClicked()) {
+        if (setupMode) {
+            stepLimit(strider_remote::LIMIT_STEP, isLinked);
+        } else {
+            look = min(look + LOOK_STEP, LOOK_MAX);
+            lookTouched = true;
+        }
+        sendAtMs = now;
+    }
+    if (M5.BtnB.wasClicked()) {
+        if (setupMode) {
+            stepLimit(-strider_remote::LIMIT_STEP, isLinked);
+        } else {
+            look = max(look - LOOK_STEP, 0);
+            lookTouched = true;
+        }
+        sendAtMs = now;
+    }
+    // 本体の返事の上限が送った値になったら、送るのをやめる
+    if (pendingLimit > 0 && isLinked && snapshot().status.limit == pendingLimit) {
+        pendingLimit = -1;
+    }
+
     if (isLinked && !wasLinked && prefs.getInt("ch", -1) != channel) {
         prefs.putInt("ch", channel);  // 見つけたチャンネルを覚える
     }
@@ -352,7 +587,11 @@ void loop() {
         sendAtMs = now + SEND_MS;
         updateStick();
         sendCommand(isLinked);
-        drawScreen(now, isLinked);
+        if (setupMode) {
+            drawSetupScreen(now, isLinked);
+        } else {
+            drawMainScreen(now, isLinked);
+        }
     }
     delay(5);
 }

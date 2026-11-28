@@ -11,8 +11,10 @@
 
 namespace strider_remote {
 
-constexpr uint8_t VERSION = 1;
+constexpr uint8_t VERSION = 2;
 constexpr uint8_t LOOK_KEEP = 0xFF;  // RemoteCommand::look がこの値なら、顔の上下は変えない
+constexpr uint8_t LIMIT_KEEP = 0;  // RemoteCommand::limit がこの値なら、歩く速さの上限は変えない
+constexpr uint8_t LIMIT_MIN = 20, LIMIT_MAX = 100, LIMIT_STEP = 10;  // 歩く速さの上限 [%](本体の設定と同じ範囲)
 
 struct __attribute__((packed)) RemoteCommand {
     char magic[4];  // "STRC"
@@ -20,6 +22,8 @@ struct __attribute__((packed)) RemoteCommand {
     int8_t x;  // スティックの倒れ(-100〜100。右が正)
     int8_t y;  // スティックの倒れ(-100〜100。上が正)
     uint8_t look;  // 顔の上下 [°](0〜60)。LOOK_KEEP なら変えない
+    uint8_t limit;  // 歩く速さの上限 [%](LIMIT_MIN〜LIMIT_MAX)。LIMIT_KEEP なら変えない。
+                    // リモコンは、本体の返事の limit がこの値になるまで送り続ける(本体は、変わったときだけ保存する)
     uint8_t seq;  // 送るたびに 1 増やす
 };
 

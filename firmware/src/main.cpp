@@ -1,7 +1,7 @@
 // Stackchan Strider: M5Stack 製品版スタックチャン(K151)を、首振りサーボの連続回転で歩かせるファームウェア。
 //
 //  - 画面はスタックチャンの顔(m5stack-avatar)。歩行中に笑顔にするかは設定で選べる(初期状態は変えない)
-//  - はじめて起動すると、画面でつなぎ方を選ぶ(直接つなぐ / 家の Wi-Fi を使う)
+//  - 起動するたびに、画面で操作のしかたを選ぶ(スマホと直接つなぐ / 家の Wi-Fi を使う / リモコンで操作)
 //  - 直接つなぐ: 本体が Wi-Fi を出す。画面の QR をスマホで読んでつなぎ、そのまま操作する
 //  - 家の Wi-Fi を使う: 設定用の Wi-Fi を出し、画面の QR をスマホで読んで家の Wi-Fi を設定する。
 //    つながると画面に操作ページの QR を出す
@@ -559,8 +559,8 @@ void showForgetConfirm() {
     stopAvatar();
     qrUntilMs = 0;
     M5.Display.fillScreen(TFT_WHITE);
-    drawCaption("スマホとのつなぎ方の設定を消しますか?", 160, 36);
-    drawCaption("消すと、つなぎ方を選ぶ画面に戻ります", 160, 70);
+    drawCaption("家の Wi-Fi の設定を消しますか?", 160, 36);
+    drawCaption("消すと再起動して、選ぶ画面に戻ります", 160, 70);
     drawCaption("下のボタンをタッチしてください", 160, 104);
     const int height = CONFIRM_BUTTON_BOTTOM - CONFIRM_BUTTON_TOP;
     M5.Display.drawRoundRect(CANCEL_LEFT, CONFIRM_BUTTON_TOP, CANCEL_RIGHT - CANCEL_LEFT, height, 10, TFT_BLACK);
@@ -597,7 +597,7 @@ void showChooseScreen() {
     M5.Display.setFont(&fonts::lgfxJapanGothic_16);
     M5.Display.setTextDatum(textdatum_t::middle_left);
     M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
-    M5.Display.drawString("操作のしかたを選ぶ(あとから選び直せます)", 10, 15);
+    M5.Display.drawString("操作のしかたを選ぶ", 10, 15);
     drawChoiceButton(DIRECT_TOP, DIRECT_BOTTOM, TFT_RED, TFT_WHITE, "スマホと直接つなぐ", "設定なしで、すぐ使えます");
     drawChoiceButton(HOME_TOP, HOME_BOTTOM, TFT_WHITE, TFT_BLACK, "家の Wi-Fi を使う", "Wi-Fi のパスワードが要ります");
     drawChoiceButton(REMOTE_TOP, REMOTE_BOTTOM, TFT_WHITE, TFT_BLACK, "リモコンで操作", "専用リモコンだけ。Wi-Fi は使いません");
@@ -739,8 +739,7 @@ void handleSaveWifi() {
     }
     prefs.putString("ssid", ssid);
     prefs.putString("pass", server.arg("pass"));
-    prefs.remove("direct");
-    prefs.remove("remote");
+    prefs.putBool("home_once", true);  // この再起動だけは、選ぶ画面を出さずに家の Wi-Fi につなぐ
     server.send(200, "application/json", "{\"ok\":1}");
     restartAtMs = millis() + 1200;
 }
@@ -867,6 +866,14 @@ void handleRemote(uint32_t now) {
         remoteDriving = false;
         stopDrive();
     }
+    // 歩く速さの上限(リモコンの設定モードで変える)。変わったときだけ保存する
+    if (command.limit >= SPEED_LIMIT_LOW && command.limit <= SPEED_LIMIT_HIGH && command.limit != speedLimit) {
+        speedLimit = command.limit;
+        prefs.putInt("limit", speedLimit);
+        if (remoteDriving) {
+            setStick(stickX, stickY);  // 歩いている最中なら、新しい上限で歩き直す
+        }
+    }
     if (command.look != strider_remote::LOOK_KEEP && command.look != remoteLook) {
         remoteLook = command.look;
         setLook(remoteLook);
@@ -929,6 +936,22 @@ bool connectHomeWifi(const String& ssid, const String& pass) {
     return WiFi.status() == WL_CONNECTED;
 }
 
+void startReadyMode();
+
+// 家の Wi-Fi を使う: 設定してあればつなぎ、無いかつながらなければ設定の画面へ
+void startHomeWifi() {
+    const String ssid = prefs.getString("ssid", "");
+    if (ssid.isEmpty()) {
+        startSetupMode();
+    } else if (connectHomeWifi(ssid, prefs.getString("pass", ""))) {
+        startReadyMode();
+    } else {
+        showMessage("家の Wi-Fi につながりません", "家の Wi-Fi の設定の画面に戻ります");
+        delay(2500);
+        startSetupMode();
+    }
+}
+
 void startReadyMode() {
     mode = Mode::Ready;
     MDNS.begin(MDNS_NAME);
@@ -966,19 +989,15 @@ void setup() {
     invertDirection = prefs.getBool("invert", false);
     smileWhileWalking = prefs.getBool("smile", false);
     speedLimit = constrain(prefs.getInt("limit", SPEED_LIMIT_DEFAULT), SPEED_LIMIT_LOW, SPEED_LIMIT_HIGH);
-    const String ssid = prefs.getString("ssid", "");
-    if (prefs.getBool("remote", false)) {
-        startRemoteMode();
-    } else if (prefs.getBool("direct", false)) {
-        startDirectMode();
-    } else if (ssid.isEmpty()) {
-        showChooseScreen();  // mode は Choose のまま。Wi-Fi はまだ使わない
-    } else if (connectHomeWifi(ssid, prefs.getString("pass", ""))) {
-        startReadyMode();
+    // 起動するたびに、操作のしかたを選ぶ画面を出す(選んだしかたは覚えない。家の Wi-Fi の設定だけは覚えておく)。
+    // ただし家の Wi-Fi を設定した直後の再起動は、そのままつなぐ
+    prefs.remove("direct");  // 以前の版が覚えていた選択
+    prefs.remove("remote");
+    if (prefs.getBool("home_once", false)) {
+        prefs.remove("home_once");
+        startHomeWifi();
     } else {
-        showMessage("家の Wi-Fi につながりません", "家の Wi-Fi の設定の画面に戻ります");
-        delay(2500);
-        startSetupMode();
+        showChooseScreen();  // mode は Choose のまま。Wi-Fi はまだ使わない
     }
 }
 
@@ -998,12 +1017,10 @@ void loop() {
         const auto touch = M5.Touch.getDetail();
         if (touch.wasPressed() && touch.x >= CHOICE_LEFT && touch.x <= CHOICE_RIGHT) {
             if (touch.y >= DIRECT_TOP && touch.y <= DIRECT_BOTTOM) {
-                prefs.putBool("direct", true);
                 startDirectMode();
             } else if (touch.y >= HOME_TOP && touch.y <= HOME_BOTTOM) {
-                startSetupMode();
+                startHomeWifi();
             } else if (touch.y >= REMOTE_TOP && touch.y <= REMOTE_BOTTOM) {
-                prefs.putBool("remote", true);
                 startRemoteMode();
             }
         }
@@ -1061,7 +1078,7 @@ void loop() {
             if (touch.wasPressed() && inButtonRow && touch.x >= ERASE_LEFT && touch.x <= ERASE_RIGHT && !restartAtMs) {
                 confirmUntilMs = 0;
                 forgetConnection();
-                showMessage("つなぎ方の設定を消しました", "再起動します");
+                showMessage("家の Wi-Fi の設定を消しました", "再起動します");
                 restartAtMs = now + 1500;
             } else if ((touch.wasPressed() && inButtonRow && touch.x >= CANCEL_LEFT && touch.x <= CANCEL_RIGHT) || now >= confirmUntilMs) {
                 confirmUntilMs = 0;
