@@ -8,6 +8,8 @@
 //  - 操作はスマホのブラウザから。操作ページのスティックを上下に倒すと前進・後退(倒した分だけ速い)、
 //    左右に倒すと、その場で左右に向きを変える(旋回)
 //  - スティックに触れている間だけ動く。触れている間は 0.3 秒ごとに合図が来て、0.9 秒途切れたら自動で止まる
+//  - 専用リモコン(remote/、M5StickC Plus2 + JoyStick Hat)からも ESP-NOW で操作できる(どのつなぎ方でも)。
+//    「リモコンで操作」を選ぶと Wi-Fi は使わず、ESP-NOW だけで待つ(QR も出さない)。やり取りの形は remote_protocol.h
 //
 // 注意: この機体では土台が回り続けるので、首(ヨー)を「角度指定」で動かす命令(goHome / stop / moveX)は使わない。
 //       それらは原点の角度まで首を回そうとして、脚が勝手に動く。止めるときは出力 0 の連続回転にする。
@@ -28,8 +30,11 @@
 #include <cmath>
 #include <mutex>
 #include <drivers/FTServo_Arduino/src/SCSCL.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
 
 #include "pages.h"
+#include "remote_protocol.h"
 
 namespace {
 
@@ -78,12 +83,14 @@ constexpr uint32_t QR_SHOW_MS = 15000;  // 操作ページの QR を出してお
 constexpr uint32_t FORGET_HOLD_MS = 5000;  // 頭の上をこの時間さわり続けると「つなぎ方の設定を消しますか」を出す
 constexpr uint32_t CONFIRM_SHOW_MS = 10000;  // 確認の画面を出しておく時間。過ぎたら何もせず顔に戻る
 constexpr int PITCH_MAX_DEG = 60;
+constexpr uint32_t REMOTE_STATUS_MS = 200;  // リモコンへ状態を返す間隔の下限
+constexpr uint8_t REMOTE_ONLY_CHANNEL = 1;  // リモコンだけで操作するときのチャンネル(リモコンが探して合わせる)
 const IPAddress SETUP_IP(192, 168, 4, 1);
 const char* const MDNS_NAME = "strider";
 
 // Choose: つなぎ方を選ぶ画面 / Setup: 家の Wi-Fi の設定待ち / Ready: 家の Wi-Fi につないで操作
-// Direct: 本体が出す Wi-Fi にスマホを直接つないで操作
-enum class Mode { Choose, Setup, Ready, Direct };
+// Direct: 本体が出す Wi-Fi にスマホを直接つないで操作 / Remote: 専用リモコンだけで操作(Wi-Fi は使わない)
+enum class Mode { Choose, Setup, Ready, Direct, Remote };
 
 Preferences prefs;
 WebServer server(80);
@@ -117,6 +124,16 @@ uint32_t qrUntilMs = 0;  // 0 以外なら、この時刻まで QR を表示し�
 int qrSecondsShown = -1;  // QR の画面にいま出している残り秒数(-1 = まだ出していない)
 uint32_t confirmUntilMs = 0;  // 0 以外なら、この時刻まで「つなぎ方の設定を消しますか」を表示している
 bool avatarRunning = false;
+
+// 専用リモコン(ESP-NOW)。受け取りは Wi-Fi のタスクで起き、loop が取り出して処理する
+portMUX_TYPE remoteMux = portMUX_INITIALIZER_UNLOCKED;
+strider_remote::RemoteCommand remoteCommand;  // 最後に届いた指令
+uint8_t remoteMac[6];  // それを送ってきたリモコン
+bool remotePending = false;  // loop がまだ処理していない指令がある
+bool remoteLinkStarted = false;
+bool remoteDriving = false;  // いまの動きはリモコンのスティックによる(中立が届いたら止める)
+int remoteLook = -1;  // リモコンから最後に受けた顔の上下 [°]
+uint32_t remoteStatusMs = 0;  // 最後にリモコンへ状態を返した時刻
 
 // ---------------------------------------------------------------- 歩行と旋回
 // ジャイロの積算(5 ms ごと)。旋回の調整で、機体の揺れの速さを求めるのに使う
@@ -559,7 +576,7 @@ void showForgetConfirm() {
 
 // つなぎ方を選ぶ画面のボタンの位置
 constexpr int CHOICE_LEFT = 12, CHOICE_RIGHT = 308;
-constexpr int DIRECT_TOP = 62, DIRECT_BOTTOM = 136, HOME_TOP = 146, HOME_BOTTOM = 220;
+constexpr int DIRECT_TOP = 36, DIRECT_BOTTOM = 100, HOME_TOP = 106, HOME_BOTTOM = 170, REMOTE_TOP = 176, REMOTE_BOTTOM = 238;
 
 void drawChoiceButton(int top, int bottom, uint16_t fill, uint16_t ink, const char* name, const char* note) {
     M5.Display.fillRoundRect(CHOICE_LEFT, top, CHOICE_RIGHT - CHOICE_LEFT, bottom - top, 10, fill);
@@ -567,9 +584,9 @@ void drawChoiceButton(int top, int bottom, uint16_t fill, uint16_t ink, const ch
     M5.Display.setTextDatum(textdatum_t::middle_center);
     M5.Display.setTextColor(ink, fill);
     M5.Display.setFont(&fonts::lgfxJapanGothic_24);
-    M5.Display.drawString(name, 160, top + 24);
+    M5.Display.drawString(name, 160, top + 20);
     M5.Display.setFont(&fonts::lgfxJapanGothic_16);
-    M5.Display.drawString(note, 160, top + 54);
+    M5.Display.drawString(note, 160, top + 46);
 }
 
 // はじめて起動したとき(と、つなぎ方の設定を消したあと)に出す、つなぎ方を選ぶ画面
@@ -580,31 +597,43 @@ void showChooseScreen() {
     M5.Display.setFont(&fonts::lgfxJapanGothic_16);
     M5.Display.setTextDatum(textdatum_t::middle_left);
     M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
-    M5.Display.drawString("スマホとのつなぎ方を選ぶ", 10, 15);
-    drawCaption("スマホから操作します。どちらかをタッチ", 160, 38);
-    drawChoiceButton(DIRECT_TOP, DIRECT_BOTTOM, TFT_RED, TFT_WHITE, "直接つなぐ", "設定なしで、すぐ使えます");
+    M5.Display.drawString("操作のしかたを選ぶ(あとから選び直せます)", 10, 15);
+    drawChoiceButton(DIRECT_TOP, DIRECT_BOTTOM, TFT_RED, TFT_WHITE, "スマホと直接つなぐ", "設定なしで、すぐ使えます");
     drawChoiceButton(HOME_TOP, HOME_BOTTOM, TFT_WHITE, TFT_BLACK, "家の Wi-Fi を使う", "Wi-Fi のパスワードが要ります");
-    M5.Display.setFont(&fonts::lgfxJapanGothic_16);
-    M5.Display.setTextColor(TFT_BLACK, TFT_WHITE);
-    M5.Display.setTextDatum(textdatum_t::bottom_center);
-    M5.Display.drawString("あとから選び直せます", 160, 239);
+    drawChoiceButton(REMOTE_TOP, REMOTE_BOTTOM, TFT_WHITE, TFT_BLACK, "リモコンで操作", "専用リモコンだけ。Wi-Fi は使いません");
 }
 
 // ---------------------------------------------------------------- ページと API
+// 動きの番号: 0 停止 / 1 前進 / -1 後退 / 2 右に旋回 / -2 左に旋回(前進・後退は、向きの入れ替えの前の、スティックの向き)
+int driveCode(Drive drive) {
+    return drive == Drive::TurnRight ? 2 : drive == Drive::TurnLeft ? -2 : drive == Drive::Walk ? (stickY > 0 ? 1 : -1) : 0;
+}
+
+// 旋回の調整の状態。調整中は、歩いて戻り終わるまで Running を返す
+Calib calibCode(Drive drive) {
+    return drive == Drive::Calibrate ? Calib::Running : calibState.load();
+}
+
+float batteryVoltage() {
+    std::lock_guard<std::mutex> lock(i2cMutex);
+    return M5StackChan.getBatteryVoltage();
+}
+
+// 顔の上下 [°]
+void setLook(int degrees) {
+    degrees = constrain(degrees, 0, PITCH_MAX_DEG);
+    pitchRequest = constrain(pitchZero + degrees * 16 / 5, 0, 1000);  // 生の位置の 1 = 0.3125°(公式ライブラリと同じ換算)
+}
+
 void sendJsonState() {
-    // drive: 0 停止 / 1 前進 / -1 後退 / 2 右に旋回 / -2 左に旋回(前進・後退は、向きの入れ替えの前の、スティックの向き)
-    // calib: 旋回の調整(0 まだ / 1 調整中 / 2 済み / 3 失敗)、center: 時計回りに回る往復の中心(-1 = まだ)。
+    // drive: driveCode の番号。calib: 旋回の調整(0 まだ / 1 調整中 / 2 済み / 3 失敗)、center: 時計回りに回る往復の中心(-1 = まだ)。
     // 調整中は、歩いて戻り終わるまで 1 を返す(操作ページは、1 の間だけ状態を読み直す)
     const Drive drive = driveMode.load();
-    const int code = drive == Drive::TurnRight ? 2 : drive == Drive::TurnLeft ? -2 : drive == Drive::Walk ? (stickY > 0 ? 1 : -1) : 0;
-    float volt = 0;
-    {
-        std::lock_guard<std::mutex> lock(i2cMutex);
-        volt = M5StackChan.getBatteryVoltage();
-    }
+    const int code = driveCode(drive);
+    const float volt = batteryVoltage();
     char json[260];
     snprintf(json, sizeof(json), "{\"drive\":%d,\"invert\":%d,\"smile\":%d,\"limit\":%d,\"volt\":%.2f,\"calib\":%d,\"center\":%d,\"pos\":%d}", code,
-             invertDirection ? 1 : 0, smileWhileWalking ? 1 : 0, speedLimit, volt, drive == Drive::Calibrate ? static_cast<int>(Calib::Running) : static_cast<int>(calibState.load()),
+             invertDirection ? 1 : 0, smileWhileWalking ? 1 : 0, speedLimit, volt, static_cast<int>(calibCode(drive)),
              turnCenter.load(), yawPos.load());
     server.sendHeader("Cache-Control", "no-store");
     server.send(200, "application/json", json);
@@ -612,6 +641,7 @@ void sendJsonState() {
 
 // スティックの倒れ。触れている間は、動かさなくても 0.3 秒ごとに来る(途切れたら止めるための合図を兼ねる)
 void handleStick() {
+    remoteDriving = false;  // スマホに切り替わった(リモコンの中立で止めない)
     setStick(server.arg("x").toInt(), server.arg("y").toInt());
     sendJsonState();
 }
@@ -622,8 +652,7 @@ void handleStop() {
 }
 
 void handleLook() {
-    const int degrees = constrain(server.arg("pitch").toInt(), 0, PITCH_MAX_DEG);
-    pitchRequest = constrain(pitchZero + degrees * 16 / 5, 0, 1000);  // 生の位置の 1 = 0.3125°(公式ライブラリと同じ換算)
+    setLook(server.arg("pitch").toInt());
     sendJsonState();
 }
 
@@ -671,6 +700,7 @@ void forgetConnection() {
     prefs.remove("ssid");
     prefs.remove("pass");
     prefs.remove("direct");
+    prefs.remove("remote");
 }
 
 void handleForget() {
@@ -710,6 +740,7 @@ void handleSaveWifi() {
     prefs.putString("ssid", ssid);
     prefs.putString("pass", server.arg("pass"));
     prefs.remove("direct");
+    prefs.remove("remote");
     server.send(200, "application/json", "{\"ok\":1}");
     restartAtMs = millis() + 1200;
 }
@@ -752,6 +783,100 @@ void startServer() {
     server.begin();
 }
 
+// ---------------------------------------------------------------- 専用リモコン(ESP-NOW)
+// Wi-Fi のタスクから呼ばれる。形を確かめて控えるだけにし、処理は loop(handleRemote)で行う
+void onRemoteReceive(const esp_now_recv_info_t* info, const uint8_t* data, int len) {
+    if (!strider_remote::isCommand(data, len)) {
+        return;
+    }
+    portENTER_CRITICAL(&remoteMux);
+    memcpy(&remoteCommand, data, sizeof(remoteCommand));
+    memcpy(remoteMac, info->src_addr, sizeof(remoteMac));
+    remotePending = true;
+    portEXIT_CRITICAL(&remoteMux);
+}
+
+// Wi-Fi を始めたあとに呼ぶ。ESP-NOW は、本体がいま使っているチャンネルで受ける(リモコンがチャンネルを探して合わせる)
+void startRemoteLink() {
+    if (esp_now_init() != ESP_OK) {
+        Serial.println("[strider] ESP-NOW init failed");
+        return;
+    }
+    esp_now_register_recv_cb(onRemoteReceive);
+    // 家の Wi-Fi につないでいると、標準では省電力で受信を間引き、リモコンの合図を取りこぼして止まる・動くを繰り返す
+    WiFi.setSleep(false);
+    remoteLinkStarted = true;
+}
+
+// リモコンへ状態を返す。送り先は、直接つなぐときは本体が出す Wi-Fi、家の Wi-Fi のときは家の Wi-Fi の側
+void sendRemoteStatus(const uint8_t* mac) {
+    if (!esp_now_is_peer_exist(mac)) {
+        esp_now_peer_info_t peer = {};
+        memcpy(peer.peer_addr, mac, sizeof(peer.peer_addr));
+        peer.channel = 0;  // いまのチャンネル
+        peer.ifidx = mode == Mode::Direct ? WIFI_IF_AP : WIFI_IF_STA;
+        peer.encrypt = false;
+        if (esp_now_add_peer(&peer) != ESP_OK) {
+            return;
+        }
+    }
+    const Drive drive = driveMode.load();
+    strider_remote::RemoteStatus status = {};
+    memcpy(status.magic, "STRS", 4);
+    status.version = strider_remote::VERSION;
+    status.drive = static_cast<int8_t>(drive == Drive::Calibrate ? 3 : driveCode(drive));
+    status.calib = static_cast<uint8_t>(calibCode(drive));
+    status.limit = static_cast<uint8_t>(speedLimit);
+    status.millivolt = static_cast<uint16_t>(constrain(lroundf(batteryVoltage() * 1000), 0L, 65535L));
+    uint8_t channel = 0;
+    wifi_second_chan_t second;
+    esp_wifi_get_channel(&channel, &second);
+    status.channel = channel;
+    esp_now_send(mac, reinterpret_cast<const uint8_t*>(&status), sizeof(status));
+}
+
+// リモコンの指令を処理する。リモコンは動かしていなくても送ってくるので、中立の指令は、リモコンで動かしていたときだけ
+// 「止める」として扱う(スマホで操作している間に、リモコンの中立で止めないため)
+void handleRemote(uint32_t now) {
+    if (!remoteLinkStarted) {
+        return;
+    }
+    strider_remote::RemoteCommand command;
+    uint8_t mac[6];
+    portENTER_CRITICAL(&remoteMux);
+    const bool pending = remotePending;
+    remotePending = false;
+    if (pending) {
+        command = remoteCommand;
+        memcpy(mac, remoteMac, sizeof(mac));
+    }
+    portEXIT_CRITICAL(&remoteMux);
+    if (!pending) {
+        return;
+    }
+    static uint32_t lastRemoteMs = 0;
+    if (lastRemoteMs && now - lastRemoteMs >= 300) {  // 合図の間があいた(取りこぼし)。調べるとき用
+        Serial.printf("[strider] remote gap %lu ms\n", static_cast<unsigned long>(now - lastRemoteMs));
+    }
+    lastRemoteMs = now;
+    const bool neutral = abs(command.x) < STICK_DEAD && abs(command.y) < STICK_DEAD;
+    if (!neutral) {
+        setStick(command.x, command.y);
+        remoteDriving = true;
+    } else if (remoteDriving) {
+        remoteDriving = false;
+        stopDrive();
+    }
+    if (command.look != strider_remote::LOOK_KEEP && command.look != remoteLook) {
+        remoteLook = command.look;
+        setLook(remoteLook);
+    }
+    if (now - remoteStatusMs >= REMOTE_STATUS_MS) {
+        remoteStatusMs = now;
+        sendRemoteStatus(mac);
+    }
+}
+
 // ---------------------------------------------------------------- Wi-Fi
 // 本体が Wi-Fi を出す(パスワードなし)。どの名前を引いても本体の IP を返し、スマホにページを開かせる
 void startAccessPoint(wifi_mode_t wifiMode) {
@@ -772,10 +897,23 @@ void startSetupMode() {
     showSetupJoinScreen();
 }
 
+// 専用リモコンだけで操作する。Wi-Fi はどこにもつながず、決まったチャンネルで ESP-NOW だけを受ける
+void startRemoteMode() {
+    mode = Mode::Remote;
+    WiFi.mode(WIFI_STA);
+    WiFi.disconnect();
+    esp_wifi_set_promiscuous(true);  // つないでいない STA のチャンネルを確実に固定する
+    esp_wifi_set_channel(REMOTE_ONLY_CHANNEL, WIFI_SECOND_CHAN_NONE);
+    esp_wifi_set_promiscuous(false);
+    startRemoteLink();
+    showFace();
+}
+
 void startDirectMode() {
     mode = Mode::Direct;
     startAccessPoint(WIFI_AP);
     startServer();
+    startRemoteLink();
     showDirectJoinScreen();  // スマホがつながるまで出したままにする(時間では消さない)
 }
 
@@ -796,6 +934,7 @@ void startReadyMode() {
     MDNS.begin(MDNS_NAME);
     MDNS.addService("http", "tcp", 80);
     startServer();
+    startRemoteLink();
     showControlQr();
 }
 
@@ -828,7 +967,9 @@ void setup() {
     smileWhileWalking = prefs.getBool("smile", false);
     speedLimit = constrain(prefs.getInt("limit", SPEED_LIMIT_DEFAULT), SPEED_LIMIT_LOW, SPEED_LIMIT_HIGH);
     const String ssid = prefs.getString("ssid", "");
-    if (prefs.getBool("direct", false)) {
+    if (prefs.getBool("remote", false)) {
+        startRemoteMode();
+    } else if (prefs.getBool("direct", false)) {
         startDirectMode();
     } else if (ssid.isEmpty()) {
         showChooseScreen();  // mode は Choose のまま。Wi-Fi はまだ使わない
@@ -861,6 +1002,9 @@ void loop() {
                 startDirectMode();
             } else if (touch.y >= HOME_TOP && touch.y <= HOME_BOTTOM) {
                 startSetupMode();
+            } else if (touch.y >= REMOTE_TOP && touch.y <= REMOTE_BOTTOM) {
+                prefs.putBool("remote", true);
+                startRemoteMode();
             }
         }
     } else if (mode == Mode::Setup) {
@@ -896,9 +1040,11 @@ void loop() {
                 }
             }
         }
-        // スマホからの合図が途切れたら止める(電波が切れた、ページを閉じた、など)
+        handleRemote(now);
+        // スマホ(またはリモコン)からの合図が途切れたら止める(電波が切れた、ページを閉じた、など)
         // 旋回の調整の間は、合図が無くても続ける(終わると自分で止まる)
         if (isDriving() && driveMode.load() != Drive::Calibrate && now - lastCommandMs > COMMAND_TIMEOUT_MS) {
+            remoteDriving = false;
             stopDrive();
         }
         if (qrUntilMs && now >= qrUntilMs) {
@@ -907,6 +1053,7 @@ void loop() {
             drawQrCountdown(now);
         }
         // 頭の上をさわって離すと操作ページの QR を出す。さわり続けると「つなぎ方の設定を消しますか」を出す
+        // (リモコンだけで操作するときは、さわり続けたときの確認だけ)
         static bool holdHandled = false;  // 長押しで確認を出したあと、指を離すまで次の操作を受け付けない
         if (confirmUntilMs) {
             const auto touch = M5.Touch.getDetail();
@@ -925,8 +1072,8 @@ void loop() {
                 holdHandled = true;
                 stopDrive();
                 showForgetConfirm();
-            } else if (M5StackChan.TouchSensor.wasReleased() && !holdHandled && !qrUntilMs) {
-                showControlQr();
+            } else if (M5StackChan.TouchSensor.wasReleased() && !holdHandled && !qrUntilMs && mode != Mode::Remote) {
+                showControlQr();  // リモコンだけで操作するときは、スマホの QR は出さない
             }
         }
         if (holdHandled && !M5StackChan.TouchSensor.isPressed()) {

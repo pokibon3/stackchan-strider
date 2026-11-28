@@ -8,6 +8,7 @@ out/
 
 # PlatformIO のビルド結果
 firmware/.pio/
+remote/.pio/
 # 書き込み用バイナリは GitHub の Releases に置く
 firmware/release/
 # 実機から吸い出した出荷時フラッシュの控え(個体の設定を含みうるので公開しない)
